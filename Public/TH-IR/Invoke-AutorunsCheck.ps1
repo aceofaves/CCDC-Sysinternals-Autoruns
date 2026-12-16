@@ -7,7 +7,7 @@ function Invoke-AutorunsCheck {
         [string]$Mode,
 
         [string]$BaselinePath = (
-            Join-Path $env:ProgramData 'WindowsHardening\Autoruns\Baseline.csv'
+            Join-Path $env:ProgramData 'Autoruns\Baseline.csv'
         ),
 
         [string]$SysinternalsPath = (
@@ -52,8 +52,9 @@ function Invoke-AutorunsCheck {
 
         $FullPath = [System.IO.Path]::GetFullPath($Path)
         $Directory = Split-Path -Path $FullPath -Parent
-
         $Root = [System.IO.Path]::GetPathRoot($FullPath)
+
+        # Validate storage filesystem
 
         if ($Root -notmatch '^[A-Za-z]:\\$') {
             throw "Baseline storage must use a local drive."
@@ -69,19 +70,11 @@ function Invoke-AutorunsCheck {
             throw "Baseline storage must use an NTFS filesystem."
         }
 
-        $CurrentPath = $Directory
-
-        while ($CurrentPath) {
-            if (Test-Path -LiteralPath $CurrentPath) {
-                $Item = Get-Item -LiteralPath $CurrentPath -Force -ErrorAction Stop
-
-                if ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-                    throw "Reparse point detected: '$CurrentPath'."
-                }
-            }
-
-            $CurrentPath = Split-Path -Path $CurrentPath -Parent
+        if ($Directory -eq $Root) {
+            throw "Baseline storage must use a dedicated directory."
         }
+
+        # Define trusted identities
 
         $AllowedSIDs = @(
             'S-1-5-32-544' # Administrators
@@ -98,6 +91,28 @@ function Invoke-AutorunsCheck {
             [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
             [System.Security.AccessControl.FileSystemRights]::TakeOwnership
         )
+
+        # Inspect existing directories for reparse points
+
+        $CurrentPath = $Directory
+
+        while ($CurrentPath) {
+            if (Test-Path -LiteralPath $CurrentPath) {
+                $Item = Get-Item -LiteralPath $CurrentPath -Force -ErrorAction Stop
+
+                if ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                    throw "Reparse point detected: '$CurrentPath'."
+                }
+
+                if (-not $Item.PSIsContainer) {
+                    throw "Expected a directory at '$CurrentPath'."
+                }
+            }
+
+            $CurrentPath = Split-Path -Path $CurrentPath -Parent
+        }
+
+        # Validate existing parent directories
 
         $CurrentPath = Split-Path -Path $Directory -Parent
 
@@ -142,16 +157,136 @@ function Invoke-AutorunsCheck {
             $CurrentPath = Split-Path -Path $CurrentPath -Parent
         }
 
-        if (Test-Path -LiteralPath $Directory) {
-            if (-not (Test-Path -LiteralPath $Directory -PathType Container)) {
-                throw "Baseline directory path is not a directory: '$Directory'."
+        # Identify directories requiring strict validation
+
+        $DirectoriesToValidate = @($Directory)
+        $MissingDirectories = @()
+
+        # Create missing directories with restrictive permissions
+
+        if (-not (Test-Path -LiteralPath $Directory)) {
+            $Security = [System.Security.AccessControl.DirectorySecurity]::new()
+
+            $Security.SetAccessRuleProtection($true, $false)
+
+            $AdminSID = [System.Security.Principal.SecurityIdentifier]::new(
+                'S-1-5-32-544'
+            )
+
+            $Security.SetOwner($AdminSID)
+
+            foreach ($SID in $AllowedSIDs) {
+                $Identity = [System.Security.Principal.SecurityIdentifier]::new($SID)
+
+                $Rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                    $Identity,
+                    [System.Security.AccessControl.FileSystemRights]::FullControl,
+                    (
+                        [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+                        [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+                    ),
+                    [System.Security.AccessControl.PropagationFlags]::None,
+                    [System.Security.AccessControl.AccessControlType]::Allow
+                )
+
+                $Security.AddAccessRule($Rule)
             }
 
-            # Validate existing directory permissions
+            $CurrentPath = $Directory
+
+            while (-not (Test-Path -LiteralPath $CurrentPath)) {
+                $MissingDirectories = @($CurrentPath) + $MissingDirectories
+                $CurrentPath = Split-Path -Path $CurrentPath -Parent
+            }
+
+            $DirectoriesToValidate = $MissingDirectories
         }
 
-        else {
-            # Create directory with restrictive permissions
+        # Create and validate storage directories in order
+
+        foreach ($ValidationPath in $DirectoriesToValidate) {
+
+            if ($ValidationPath -in $MissingDirectories) {
+                [System.IO.Directory]::CreateDirectory(
+                    $ValidationPath,
+                    $Security
+                ) | Out-Null
+
+                Write-Verbose "Prepared baseline storage directory: $ValidationPath"
+            }
+
+            $Item = Get-Item -LiteralPath $ValidationPath -Force -ErrorAction Stop
+
+            if (-not $Item.PSIsContainer) {
+                throw "Expected a directory at '$ValidationPath'."
+            }
+
+            if ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Reparse point detected: '$ValidationPath'."
+            }
+
+            # Validate directory ownership
+
+            $Acl = Get-Acl -LiteralPath $ValidationPath -ErrorAction Stop
+
+            $OwnerSID = $Acl.GetOwner(
+                [System.Security.Principal.SecurityIdentifier]
+            ).Value
+
+            if ($OwnerSID -notin $AllowedSIDs) {
+                throw "Untrusted baseline directory owner at '$ValidationPath'. SID: $OwnerSID."
+            }
+
+            # Validate permission inheritance
+
+            if (-not $Acl.AreAccessRulesProtected) {
+                throw "Baseline directory must have permission inheritance disabled: '$ValidationPath'."
+            }
+
+            # Validate directory access rules
+
+            $Rules = $Acl.GetAccessRules(
+                $true,
+                $true,
+                [System.Security.Principal.SecurityIdentifier]
+            )
+
+            foreach ($Rule in $Rules) {
+                if ($Rule.AccessControlType -eq 'Deny') {
+                    throw "Unexpected Deny rule at '$ValidationPath'. SID: $($Rule.IdentityReference.Value)."
+                }
+
+                if ($Rule.IdentityReference.Value -notin $AllowedSIDs) {
+                    throw "Unauthorized baseline directory access at '$ValidationPath'. SID: $($Rule.IdentityReference.Value)."
+                }
+            }
+
+            # Verify required Full Control permissions
+
+            $RequiredInheritance = (
+                [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+                [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+            )
+
+            foreach ($SID in $AllowedSIDs) {
+                $FullControl = $Rules | Where-Object {
+                    $_.IdentityReference.Value -eq $SID -and
+                    $_.AccessControlType -eq 'Allow' -and
+                    $_.PropagationFlags -eq
+                        [System.Security.AccessControl.PropagationFlags]::None -and
+                    ($_.InheritanceFlags -band $RequiredInheritance) -eq
+                        $RequiredInheritance -and
+                    ($_.FileSystemRights -band
+                        [System.Security.AccessControl.FileSystemRights]::FullControl) -eq
+                        [System.Security.AccessControl.FileSystemRights]::FullControl
+                }
+
+                if (-not $FullControl) {
+                    throw "Required inheritable Full Control permission missing at '$ValidationPath'. SID: $SID."
+                }
+            }
+
+            Write-Verbose "Validated baseline storage directory: $ValidationPath"
         }
     }
 
@@ -168,7 +303,10 @@ function Invoke-AutorunsCheck {
     }
 
     # Main execution logic
+
     $AutorunscPath = Resolve-AutorunsPath -Directory $SysinternalsPath
 
     Write-Verbose "Validated Autorunsc executable: $AutorunscPath"
+
+    Initialize-AutorunsStorage -Path $BaselinePath
 }
