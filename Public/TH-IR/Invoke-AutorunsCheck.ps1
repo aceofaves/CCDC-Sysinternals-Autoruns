@@ -290,6 +290,86 @@ function Invoke-AutorunsCheck {
         }
     }
 
+    function Assert-SecureAutorunsFile {
+        param (
+            [Parameter(Mandatory = $true)]
+            [string]$Path
+        )
+
+        # Retrieve existing file
+
+        $Item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+
+        # Verify file type
+
+        if ($Item -isnot [System.IO.FileInfo]) {
+            throw "Expected a file at '$Path'."
+        }
+
+        # Reject reparse points
+
+        if ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Reparse point detected: '$Path'."
+        }
+
+        # Define trusted identities
+
+        $AllowedSIDs = @(
+            'S-1-5-32-544' # Administrators
+            'S-1-5-18'    # SYSTEM
+        )
+
+        # Validate file ownership
+
+        $Acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+
+        $OwnerSID = $Acl.GetOwner(
+            [System.Security.Principal.SecurityIdentifier]
+        ).Value
+
+        if ($OwnerSID -notin $AllowedSIDs) {
+            throw "Untrusted file owner at '$Path'. SID: $OwnerSID."
+        }
+
+        # Validate file access rules
+
+        $Rules = $Acl.GetAccessRules(
+            $true,
+            $true,
+            [System.Security.Principal.SecurityIdentifier]
+        )
+
+        foreach ($Rule in $Rules) {
+            if ($Rule.AccessControlType -eq 'Deny') {
+                throw "Unexpected Deny rule at '$Path'. SID: $($Rule.IdentityReference.Value)."
+            }
+
+            if ($Rule.IdentityReference.Value -notin $AllowedSIDs) {
+                throw "Unauthorized file access at '$Path'. SID: $($Rule.IdentityReference.Value)."
+            }
+        }
+
+        # Verify required Full Control permissions
+
+        foreach ($SID in $AllowedSIDs) {
+            $FullControl = $Rules | Where-Object {
+                $_.IdentityReference.Value -eq $SID -and
+                $_.AccessControlType -eq 'Allow' -and
+                $_.PropagationFlags -eq
+                    [System.Security.AccessControl.PropagationFlags]::None -and
+                ($_.FileSystemRights -band
+                    [System.Security.AccessControl.FileSystemRights]::FullControl) -eq
+                    [System.Security.AccessControl.FileSystemRights]::FullControl
+            }
+
+            if (-not $FullControl) {
+                throw "Required Full Control permission missing at '$Path'. SID: $SID."
+            }
+        }
+
+        Write-Verbose "Validated secure file: $Path"
+    }
+
     function Get-AutorunsSnapshot {
         # Collect and validate Autoruns data
     }
@@ -309,4 +389,10 @@ function Invoke-AutorunsCheck {
     Write-Verbose "Validated Autorunsc executable: $AutorunscPath"
 
     Initialize-AutorunsStorage -Path $BaselinePath
+
+    # Validate existing baseline file
+
+    if (Test-Path -LiteralPath $BaselinePath -ErrorAction Stop) {
+        Assert-SecureAutorunsFile -Path $BaselinePath
+    }
 }
