@@ -474,6 +474,76 @@ function Invoke-AutorunsCheck {
         return $Baselines
     }
 
+    function Select-AutorunsBaseline {
+        param (
+            [Parameter(Mandatory = $true)]
+            [AllowEmptyCollection()]
+            [object[]]$Baselines,
+
+            [string]$Timestamp
+        )
+
+        # Require an existing baseline
+
+        if ($Baselines.Count -eq 0) {
+            throw "No Autoruns baselines exist. Create a baseline first."
+        }
+
+        # Handle explicit timestamp selection
+
+        if (-not [string]::IsNullOrWhiteSpace($Timestamp)) {
+            if ($Timestamp -cnotmatch '^[0-9]{8}_[0-9]{6}$') {
+                throw "Invalid baseline timestamp. Expected yyyyMMdd_HHmmss."
+            }
+
+            $SelectedBaseline = $Baselines | Where-Object {
+                $_.BaseName -ceq "Baseline_$Timestamp"
+            }
+
+            if (-not $SelectedBaseline) {
+                throw "No baseline found for timestamp '$Timestamp'."
+            }
+
+            return $SelectedBaseline
+        }
+
+        # Display interactive baseline selection
+
+        Write-Host ""
+        Write-Host "Available Autoruns baselines:"
+        Write-Host ""
+
+        for ($i = 0; $i -lt $Baselines.Count; $i++) {
+            $BaselineID = $Baselines[$i].BaseName.Substring(9)
+
+            Write-Host "[$($i + 1)] $BaselineID"
+        }
+
+        Write-Host "[0] Cancel"
+
+        # Validate operator selection
+
+        while ($true) {
+            $Selection = Read-Host "Select a baseline"
+            $SelectionNumber = 0
+
+            if ([int]::TryParse($Selection, [ref]$SelectionNumber)) {
+                if ($SelectionNumber -eq 0) {
+                    return
+                }
+
+                if (
+                    $SelectionNumber -ge 1 -and
+                    $SelectionNumber -le $Baselines.Count
+                ) {
+                    return $Baselines[$SelectionNumber - 1]
+                }
+            }
+
+            Write-Warning "Invalid selection. Please try again."
+        }
+    }
+
     function Save-AutorunsBaseline {
         param (
             [Parameter(Mandatory = $true)]
@@ -592,6 +662,106 @@ function Invoke-AutorunsCheck {
         }
     }
 
+    function Import-AutorunsBaseline {
+        param (
+            [Parameter(Mandatory = $true)]
+            [string]$CsvPath
+        )
+
+        # Resolve associated hash file
+
+        $HashPath = [System.IO.Path]::ChangeExtension(
+            $CsvPath,
+            '.sha256'
+        )
+
+        # Validate baseline file security
+
+        Assert-SecureAutorunsFile -Path $CsvPath
+        Assert-SecureAutorunsFile -Path $HashPath
+
+        # Read stored integrity hash
+
+        $ExpectedHash = (
+            Get-Content -LiteralPath $HashPath `
+                -Raw -ErrorAction Stop
+        ).Trim()
+
+        # Validate SHA-256 hash format
+
+        if ($ExpectedHash -notmatch '^[A-Fa-f0-9]{64}$') {
+            throw "Invalid baseline hash format at '$HashPath'."
+        }
+
+        # Calculate current baseline hash
+
+        $ActualHash = (
+            Get-FileHash -LiteralPath $CsvPath `
+                -Algorithm SHA256 `
+                -ErrorAction Stop
+        ).Hash
+
+        # Verify baseline integrity
+
+        if ($ActualHash -ne $ExpectedHash) {
+            throw "Baseline integrity verification failed: '$CsvPath'."
+        }
+
+        Write-Verbose "Baseline integrity verified: $CsvPath"
+
+        # Import baseline records
+
+        $BaselineSnapshot = @(
+            Import-Csv -LiteralPath $CsvPath `
+                -Encoding UTF8 `
+                -ErrorAction Stop
+        )
+
+        if ($BaselineSnapshot.Count -eq 0) {
+            throw "Baseline contains no records."
+        }
+
+        # Define required CSV columns
+
+        $RequiredColumns = @(
+            'Entry'
+            'Entry Location'
+            'Category'
+            'Profile'
+            'Enabled'
+            'Image Path'
+            'Launch String'
+            'SHA-256'
+            'Signer'
+        )
+
+        # Validate baseline structure
+
+        $ActualColumns = $BaselineSnapshot[0].PSObject.Properties.Name
+
+        foreach ($Column in $RequiredColumns) {
+            if ($Column -notin $ActualColumns) {
+                throw "Required baseline column missing: '$Column'."
+            }
+        }
+
+        # Validate required record values
+
+        foreach ($Record in $BaselineSnapshot) {
+            if (
+                [string]::IsNullOrWhiteSpace($Record.'Entry Location') -or
+                [string]::IsNullOrWhiteSpace($Record.Category) -or
+                [string]::IsNullOrWhiteSpace($Record.Profile)
+            ) {
+                throw "Baseline contains a record with missing required values."
+            }
+        }
+
+        Write-Verbose "Imported $($BaselineSnapshot.Count) baseline records."
+
+        return $BaselineSnapshot
+    }
+
     function Compare-AutorunsSnapshot {
         # Identify and classify changes
     }
@@ -640,6 +810,28 @@ function Invoke-AutorunsCheck {
         return
     }
 
+    # Select and verify baseline for comparison
+
+    if ($Mode -eq 'Compare') {
+        $SelectedBaseline = Select-AutorunsBaseline `
+            -Baselines $ExistingBaselines `
+            -Timestamp $BaselineTimestamp
+
+        if ($null -eq $SelectedBaseline) {
+            Write-Host "Baseline comparison cancelled."
+            return
+        }
+
+        Write-Verbose "Selected baseline: $($SelectedBaseline.Name)"
+
+        $BaselineSnapshot = @(
+            Import-AutorunsBaseline `
+                -CsvPath $SelectedBaseline.FullName
+        )
+
+        Write-Verbose "Baseline contains $($BaselineSnapshot.Count) records."
+    }
+
     # Validate Autorunsc executable
 
     $AutorunscPath = Resolve-AutorunsPath -Directory $SysinternalsPath
@@ -654,7 +846,7 @@ function Invoke-AutorunsCheck {
 
     Write-Verbose "Current snapshot contains $($CurrentSnapshot.Count) records."
 
-        # Save a new baseline
+    # Save a new baseline
 
     if ($Mode -eq 'Baseline') {
         Save-AutorunsBaseline `
