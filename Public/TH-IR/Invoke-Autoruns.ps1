@@ -1,4 +1,4 @@
-function Invoke-AutorunsCheck {
+function Invoke-Autoruns {
     [CmdletBinding()]
     param (
         [Parameter(Mandatory = $true)]
