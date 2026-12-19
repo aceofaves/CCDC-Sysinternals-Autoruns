@@ -386,12 +386,24 @@ function Invoke-Autoruns {
 
         Write-Verbose "Collecting Autoruns snapshot..."
 
+        $LinesRead = 0
+
         $RawOutput = @(
-            & $AutorunscPath -accepteula -a '*' -h -s -t -c -nobanner
+            & $AutorunscPath -accepteula -a '*' -h -s -t -c -nobanner |
+                ForEach-Object {
+                    $LinesRead++
+
+                    if ($ScanProgress -and $LinesRead % 100 -eq 0) {
+                        Write-Progress @ScanProgress `
+                            -Status "Collecting snapshot ($LinesRead lines received)" `
+                            -PercentComplete 50
+                    }
+
+                    $_
+                }
         )
 
         $ScanExitCode = $LASTEXITCODE
-
         # Validate execution
 
         if ($ScanExitCode -ne 0) {
@@ -906,7 +918,20 @@ function Invoke-Autoruns {
 
         # Compare each identity group
 
+             $GroupsDone = 0
+
         foreach ($Key in $AllKeys) {
+            if ($ScanProgress -and $GroupsDone % 50 -eq 0) {
+                $Percent = 75 + [math]::Floor(
+                    25 * $GroupsDone / $AllKeys.Count
+                )
+
+                Write-Progress @ScanProgress `
+                    -Status "Comparing groups ($GroupsDone of $($AllKeys.Count) complete)" `
+                    -PercentComplete $Percent
+            }
+
+            $GroupsDone++
 
             $BaselineRecords = @()
             $CurrentRecords = @()
@@ -1300,7 +1325,7 @@ function Invoke-Autoruns {
         return
     }
 
-    # Select and verify baseline for comparison
+        # Select baseline for comparison
 
     if ($Mode -eq 'Compare') {
         $SelectedBaseline = Select-AutorunsBaseline `
@@ -1311,61 +1336,107 @@ function Invoke-Autoruns {
             Write-Host "Baseline comparison cancelled."
             return
         }
-
-        Write-Verbose "Selected baseline: $($SelectedBaseline.Name)"
-
-        $BaselineSnapshot = @(
-            Import-AutorunsBaseline `
-                -CsvPath $SelectedBaseline.FullName
-        )
-
-        Write-Verbose "Baseline contains $($BaselineSnapshot.Count) records."
     }
 
-    # Validate Autorunsc executable
+    # Configure progress reporting
 
-    $AutorunscPath = Resolve-AutorunsPath -Directory $SysinternalsPath
-
-    Write-Verbose "Validated Autorunsc executable: $AutorunscPath"
-
-    # Collect current Autoruns snapshot
-
-    $CurrentSnapshot = @(
-        Get-AutorunsSnapshot -AutorunscPath $AutorunscPath
-    )
-
-    Write-Verbose "Current snapshot contains $($CurrentSnapshot.Count) records."
-
-    # Save a new baseline
-
-    if ($Mode -eq 'Baseline') {
-        Save-AutorunsBaseline `
-            -Snapshot $CurrentSnapshot `
-            -Directory $BaselineDirectory
-
-        Write-Host "Autoruns baseline created successfully."
-
-        return
+    $ScanProgress = @{
+        Id       = 156
+        Activity = "Autoruns - $Mode"
     }
 
-    # Compare snapshots and return requested output
+    try {
+        # Verify and import selected baseline
 
-    if ($Mode -eq 'Compare') {
-        $ComparisonResult = Compare-AutorunsSnapshot `
-            -BaselineSnapshot $BaselineSnapshot `
-            -CurrentSnapshot $CurrentSnapshot
+        if ($Mode -eq 'Compare') {
+            Write-Progress @ScanProgress `
+                -Status 'Verifying and loading baseline' `
+                -PercentComplete 0
 
-        if ($AsObject) {
-            $ComparisonResult | Add-Member `
-            -NotePropertyName BaselineTimestamp `
-            -NotePropertyValue $SelectedBaseline.BaseName.Substring(9)
-            return $ComparisonResult
+            Write-Verbose "Selected baseline: $($SelectedBaseline.Name)"
+
+            $BaselineSnapshot = @(
+                Import-AutorunsBaseline `
+                    -CsvPath $SelectedBaseline.FullName
+            )
+
+            Write-Verbose "Baseline contains $($BaselineSnapshot.Count) records."
         }
 
-        Show-AutorunsComparison `
-            -Result $ComparisonResult `
-            -BaselineName $SelectedBaseline.BaseName
+        # Validate Autorunsc executable
 
-        return
+        Write-Progress @ScanProgress `
+            -Status 'Validating Autorunsc' `
+            -PercentComplete 25
+
+        $AutorunscPath = Resolve-AutorunsPath `
+            -Directory $SysinternalsPath
+
+        Write-Verbose "Validated Autorunsc executable: $AutorunscPath"
+
+        # Collect current Autoruns snapshot
+
+        Write-Progress @ScanProgress `
+            -Status 'Collecting snapshot' `
+            -PercentComplete 50
+
+        $CurrentSnapshot = @(
+            Get-AutorunsSnapshot -AutorunscPath $AutorunscPath
+        )
+
+        Write-Verbose "Current snapshot contains $($CurrentSnapshot.Count) records."
+
+        # Save a new baseline
+
+        if ($Mode -eq 'Baseline') {
+            Write-Progress @ScanProgress `
+                -Status 'Saving baseline' `
+                -PercentComplete 75
+
+            Save-AutorunsBaseline `
+                -Snapshot $CurrentSnapshot `
+                -Directory $BaselineDirectory
+
+            Write-Progress @ScanProgress `
+                -Status 'Baseline saved successfully' `
+                -PercentComplete 100
+
+            Write-Host "Autoruns baseline created successfully."
+
+            return
+        }
+
+        # Compare snapshots and return requested output
+
+        if ($Mode -eq 'Compare') {
+            Write-Progress @ScanProgress `
+                -Status 'Grouping records' `
+                -PercentComplete 75
+
+            $ComparisonResult = Compare-AutorunsSnapshot `
+                -BaselineSnapshot $BaselineSnapshot `
+                -CurrentSnapshot $CurrentSnapshot
+
+            Write-Progress @ScanProgress `
+                -Status 'Preparing results' `
+                -PercentComplete 100
+
+            if ($AsObject) {
+                $ComparisonResult | Add-Member `
+                    -NotePropertyName BaselineTimestamp `
+                    -NotePropertyValue $SelectedBaseline.BaseName.Substring(9)
+
+                return $ComparisonResult
+            }
+
+            Show-AutorunsComparison `
+                -Result $ComparisonResult `
+                -BaselineName $SelectedBaseline.BaseName
+
+            return
+        }
+    }
+    finally {
+        Write-Progress @ScanProgress -Completed
     }
 }
