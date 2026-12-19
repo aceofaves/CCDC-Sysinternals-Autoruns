@@ -15,7 +15,9 @@ function Invoke-Autoruns {
 
         [string]$BaselineTimestamp,
 
-        [switch]$Force
+        [switch]$Force,
+
+        [switch]$AsObject
     )
 
     # Internal helper functions
@@ -1125,7 +1127,136 @@ function Invoke-Autoruns {
         }
     }
 
+        function Show-AutorunsComparison {
+        param (
+            [Parameter(Mandatory = $true)]
+            [object]$Result,
+
+            [Parameter(Mandatory = $true)]
+            [string]$BaselineName
+        )
+
+        Write-Host ""
+        Write-Host "AUTORUNS COMPARISON RESULTS" -ForegroundColor Cyan
+        Write-Host "Baseline: $BaselineName"
+        Write-Host ""
+        Write-Host "Baseline records: $($Result.BaselineCount)"
+        Write-Host "Current records:  $($Result.CurrentCount)"
+        Write-Host ""
+
+        Write-Host "Added:     $($Result.Summary.Added)"
+        Write-Host "Removed:   $($Result.Summary.Removed)"
+        Write-Host "Modified:  $($Result.Summary.Modified)"
+        Write-Host "Ambiguous: $($Result.Summary.Ambiguous)"
+        Write-Host "Unchanged: $($Result.Summary.Unchanged)"
+        Write-Host ""
+
+                if ($Result.Changes.Count -eq 0) {
+            Write-Host "No changes detected in monitored properties."
+            return
+        }
+
+        foreach ($Change in $Result.Changes) {
+
+            Write-Host ("-" * 60)
+            Write-Host "[$($Change.ChangeType.ToUpper())]" -ForegroundColor Yellow
+            Write-Host ""
+
+            Write-Host "Entry:          $($Change.Entry)"
+            Write-Host "Category:       $($Change.Category)"
+            Write-Host "Profile:        $($Change.Profile)"
+            Write-Host "Entry Location: $($Change.EntryLocation)"
+            Write-Host ""
+
+                        switch ($Change.ChangeType) {
+
+                'Added' {
+                    $Record = $Change.CurrentRecord
+
+                    Write-Host "Enabled:       $($Record.Enabled)"
+                    Write-Host "Image Path:    $($Record.'Image Path')"
+                    Write-Host "Launch String: $($Record.'Launch String')"
+                    Write-Host "SHA-256:       $($Record.'SHA-256')"
+                    Write-Host "Signer:        $($Record.Signer)"
+                }
+
+                'Removed' {
+                    $Record = $Change.BaselineRecord
+
+                    Write-Host "Enabled:       $($Record.Enabled)"
+                    Write-Host "Image Path:    $($Record.'Image Path')"
+                    Write-Host "Launch String: $($Record.'Launch String')"
+                    Write-Host "SHA-256:       $($Record.'SHA-256')"
+                    Write-Host "Signer:        $($Record.Signer)"
+                }
+
+                'Modified' {
+                    Write-Host "Changed Properties:"
+                    Write-Host ""
+
+                    foreach ($PropertyChange in $Change.PropertyChanges) {
+
+                        Write-Host "  $($PropertyChange.Property)"
+                        Write-Host "    Baseline: $($PropertyChange.BaselineValue)"
+                        Write-Host "    Current:  $($PropertyChange.CurrentValue)"
+                        Write-Host ""
+                    }
+                }
+
+                'Ambiguous' {
+                    Write-Host "Unable to reliably match records."
+                    Write-Host "Unmatched baseline records: $($Change.BaselineCount)"
+                    Write-Host "Unmatched current records:  $($Change.CurrentCount)"
+                    Write-Host ""
+
+                    Write-Host "Baseline Candidates:" -ForegroundColor Cyan
+
+                    foreach ($Record in $Change.BaselineRecords) {
+                        Write-Host ""
+                        Write-Host "  Enabled:       $($Record.Enabled)"
+                        Write-Host "  Image Path:    $($Record.'Image Path')"
+                        Write-Host "  Launch String: $($Record.'Launch String')"
+                        Write-Host "  SHA-256:       $($Record.'SHA-256')"
+                        Write-Host "  Signer:        $($Record.Signer)"
+                    }
+
+                    Write-Host ""
+                    Write-Host "Current Candidates:" -ForegroundColor Cyan
+
+                    foreach ($Record in $Change.CurrentRecords) {
+                        Write-Host ""
+                        Write-Host "  Enabled:       $($Record.Enabled)"
+                        Write-Host "  Image Path:    $($Record.'Image Path')"
+                        Write-Host "  Launch String: $($Record.'Launch String')"
+                        Write-Host "  SHA-256:       $($Record.'SHA-256')"
+                        Write-Host "  Signer:        $($Record.Signer)"
+                    }
+                }
+            }
+        }
+    }
+
     # Main execution logic
+
+        # Validate parameter combinations
+
+    if ($Force -and $Mode -ne 'Baseline') {
+        throw "-Force is only supported in Baseline mode."
+    }
+
+    if ($AsObject -and $Mode -ne 'Compare') {
+        throw "-AsObject is only supported in Compare mode."
+    }
+
+    if ($PSBoundParameters.ContainsKey('BaselineTimestamp') -and
+        $Mode -ne 'Compare') {
+        throw "-BaselineTimestamp is only supported in Compare mode."
+    }
+
+    if ($PSBoundParameters.ContainsKey('SysinternalsPath') -and
+        $Mode -eq 'List') {
+        throw "-SysinternalsPath is not supported in List mode."
+    }
 
     # Normalize and validate baseline storage
 
@@ -1213,6 +1344,27 @@ function Invoke-Autoruns {
             -Directory $BaselineDirectory
 
         Write-Host "Autoruns baseline created successfully."
+
+        return
+    }
+
+    # Compare snapshots and return requested output
+
+    if ($Mode -eq 'Compare') {
+        $ComparisonResult = Compare-AutorunsSnapshot `
+            -BaselineSnapshot $BaselineSnapshot `
+            -CurrentSnapshot $CurrentSnapshot
+
+        if ($AsObject) {
+            $ComparisonResult | Add-Member `
+            -NotePropertyName BaselineTimestamp `
+            -NotePropertyValue $SelectedBaseline.BaseName.Substring(9)
+            return $ComparisonResult
+        }
+
+        Show-AutorunsComparison `
+            -Result $ComparisonResult `
+            -BaselineName $SelectedBaseline.BaseName
 
         return
     }
