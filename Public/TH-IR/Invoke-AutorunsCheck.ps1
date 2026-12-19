@@ -371,7 +371,82 @@ function Invoke-AutorunsCheck {
     }
 
     function Get-AutorunsSnapshot {
-        # Collect and validate Autoruns data
+        param (
+            [Parameter(Mandatory = $true)]
+            [string]$AutorunscPath
+        )
+
+        # Collect Autoruns output
+
+        Write-Verbose "Collecting Autoruns snapshot..."
+
+        $RawOutput = @(
+            & $AutorunscPath -accepteula -a '*' -h -s -t -c -nobanner
+        )
+
+        $ScanExitCode = $LASTEXITCODE
+
+        # Validate execution
+
+        if ($ScanExitCode -ne 0) {
+            throw "Autorunsc failed with exit code $ScanExitCode."
+        }
+
+        if ($RawOutput.Count -lt 2) {
+            throw "Autorunsc returned insufficient snapshot data."
+        }
+
+                # Convert CSV output into PowerShell objects
+
+        $Snapshot = @(
+            $RawOutput | ConvertFrom-Csv -ErrorAction Stop
+        )
+
+        if ($Snapshot.Count -eq 0) {
+            throw "Autoruns snapshot contains no records."
+        }
+
+        # Define required CSV columns
+
+        $RequiredColumns = @(
+            'Entry'
+            'Entry Location'
+            'Category'
+            'Profile'
+            'Enabled'
+            'Image Path'
+            'Launch String'
+            'SHA-256'
+            'Signer'
+        )
+
+        # Validate CSV structure
+
+        $ActualColumns = $Snapshot[0].PSObject.Properties.Name
+
+        foreach ($Column in $RequiredColumns) {
+            if ($Column -notin $ActualColumns) {
+                throw "Required Autoruns column missing: '$Column'."
+            }
+        }
+
+                # Validate required record values
+
+        foreach ($Record in $Snapshot) {
+            if (
+                [string]::IsNullOrWhiteSpace($Record.'Entry Location') -or
+                [string]::IsNullOrWhiteSpace($Record.Category) -or
+                [string]::IsNullOrWhiteSpace($Record.Profile)
+            ) {
+                throw "Autoruns snapshot contains a record with missing required values."
+            }
+        }
+
+        # Return validated snapshot
+
+        Write-Verbose "Collected $($Snapshot.Count) Autoruns records."
+
+        return $Snapshot
     }
 
     function Save-AutorunsBaseline {
@@ -395,4 +470,12 @@ function Invoke-AutorunsCheck {
     if (Test-Path -LiteralPath $BaselinePath -ErrorAction Stop) {
         Assert-SecureAutorunsFile -Path $BaselinePath
     }
+
+    # Collect current Autoruns snapshot
+
+    $CurrentSnapshot = @(
+        Get-AutorunsSnapshot -AutorunscPath $AutorunscPath
+    )
+
+    Write-Verbose "Current snapshot contains $($CurrentSnapshot.Count) records."
 }
