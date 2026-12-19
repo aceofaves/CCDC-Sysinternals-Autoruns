@@ -763,7 +763,366 @@ function Invoke-Autoruns {
     }
 
     function Compare-AutorunsSnapshot {
-        # Identify and classify changes
+        param (
+            [Parameter(Mandatory = $true)]
+            [object[]]$BaselineSnapshot,
+
+            [Parameter(Mandatory = $true)]
+            [object[]]$CurrentSnapshot
+        )
+
+        # Define entry identity properties
+
+        $IdentityProperties = @(
+            'Entry'
+            'Entry Location'
+            'Category'
+            'Profile'
+        )
+
+        # Define monitored properties
+
+        $MonitoredProperties = @(
+            'Enabled'
+            'Image Path'
+            'Launch String'
+            'SHA-256'
+            'Signer'
+        )
+
+        # Generate a composite identity key
+
+        function Get-AutorunsEntryKey {
+            param (
+                [Parameter(Mandatory = $true)]
+                [object]$Record,
+
+                [Parameter(Mandatory = $true)]
+                [string[]]$Properties
+            )
+
+            $Values = @(
+                foreach ($Property in $Properties) {
+                    [string]$Record.$Property
+                }
+            )
+
+            return (ConvertTo-Json -InputObject $Values -Compress)
+        }
+
+        # Group snapshot records by identity
+
+        function Group-AutorunsEntries {
+            param (
+                [Parameter(Mandatory = $true)]
+                [object[]]$Snapshot,
+
+                [Parameter(Mandatory = $true)]
+                [string[]]$Properties
+            )
+
+            $Groups = @{}
+
+            foreach ($Record in $Snapshot) {
+                $Key = Get-AutorunsEntryKey `
+                    -Record $Record `
+                    -Properties $Properties
+
+                if (-not $Groups.ContainsKey($Key)) {
+                    $Groups[$Key] = [System.Collections.Generic.List[object]]::new()
+                }
+
+                $Groups[$Key].Add($Record)
+            }
+
+            return $Groups
+        }
+
+                # Identify differences between two records
+
+        function Get-AutorunsPropertyChanges {
+            param (
+                [Parameter(Mandatory = $true)]
+                [object]$BaselineRecord,
+
+                [Parameter(Mandatory = $true)]
+                [object]$CurrentRecord,
+
+                [Parameter(Mandatory = $true)]
+                [string[]]$Properties
+            )
+
+            foreach ($Property in $Properties) {
+
+                $OldValue = [string]$BaselineRecord.$Property
+                $NewValue = [string]$CurrentRecord.$Property
+
+                if ($OldValue -cne $NewValue) {
+
+                    [PSCustomObject]@{
+                        Property      = $Property
+                        BaselineValue = $OldValue
+                        CurrentValue  = $NewValue
+                    }
+                }
+            }
+        }
+        
+        # Build grouped lookup tables
+
+        $BaselineGroups = Group-AutorunsEntries `
+            -Snapshot $BaselineSnapshot `
+            -Properties $IdentityProperties
+
+        $CurrentGroups = Group-AutorunsEntries `
+            -Snapshot $CurrentSnapshot `
+            -Properties $IdentityProperties
+
+        Write-Verbose "Baseline identity groups: $($BaselineGroups.Count)"
+        Write-Verbose "Current identity groups: $($CurrentGroups.Count)"
+
+        # Collect all unique identity keys
+
+        $AllKeys = @(
+            (@($BaselineGroups.Keys) + @($CurrentGroups.Keys)) |
+                Sort-Object -Unique
+        )
+
+        Write-Verbose "Total unique identity groups: $($AllKeys.Count)"
+
+        # Initialize comparison results
+
+        $Changes = [System.Collections.Generic.List[object]]::new()
+
+        $Summary = [ordered]@{
+            Added     = 0
+            Removed   = 0
+            Modified  = 0
+            Ambiguous = 0
+            Unchanged = 0
+        }
+
+        # Compare each identity group
+
+        foreach ($Key in $AllKeys) {
+
+            $BaselineRecords = @()
+            $CurrentRecords = @()
+
+            if ($BaselineGroups.ContainsKey($Key)) {
+                $BaselineRecords = $BaselineGroups[$Key].ToArray()
+            }
+
+            if ($CurrentGroups.ContainsKey($Key)) {
+                $CurrentRecords = $CurrentGroups[$Key].ToArray()
+            }
+
+            # Identify added entries
+
+            if ($BaselineRecords.Count -eq 0) {
+
+                foreach ($Record in $CurrentRecords) {
+
+                    $Changes.Add([PSCustomObject]@{
+                        ChangeType     = 'Added'
+                        Entry          = $Record.Entry
+                        EntryLocation  = $Record.'Entry Location'
+                        Category       = $Record.Category
+                        Profile        = $Record.Profile
+                        BaselineRecord = $null
+                        CurrentRecord  = $Record
+                    })
+
+                    $Summary.Added++
+                }
+
+                continue
+            }
+
+                        # Identify removed entries
+
+            if ($CurrentRecords.Count -eq 0) {
+
+                foreach ($Record in $BaselineRecords) {
+
+                    $Changes.Add([PSCustomObject]@{
+                        ChangeType     = 'Removed'
+                        Entry          = $Record.Entry
+                        EntryLocation  = $Record.'Entry Location'
+                        Category       = $Record.Category
+                        Profile        = $Record.Profile
+                        BaselineRecord = $Record
+                        CurrentRecord  = $null
+                    })
+
+                    $Summary.Removed++
+                }
+
+                continue
+            }
+
+                        # Track matched and unmatched records
+
+            $MatchedCurrent = [bool[]]::new($CurrentRecords.Count)
+
+            $UnmatchedBaseline = [System.Collections.Generic.List[object]]::new()
+
+            foreach ($BaselineRecord in $BaselineRecords) {
+
+                $MatchFound = $false
+
+                for ($i = 0; $i -lt $CurrentRecords.Count; $i++) {
+
+                    if ($MatchedCurrent[$i]) {
+                        continue
+                    }
+
+                    $PropertyChanges = @(
+                        Get-AutorunsPropertyChanges `
+                            -BaselineRecord $BaselineRecord `
+                            -CurrentRecord $CurrentRecords[$i] `
+                            -Properties $MonitoredProperties
+                    )
+
+                    if ($PropertyChanges.Count -eq 0) {
+
+                        $MatchedCurrent[$i] = $true
+                        $MatchFound = $true
+                        $Summary.Unchanged++
+
+                        break
+                    }
+                }
+
+                if (-not $MatchFound) {
+                    $UnmatchedBaseline.Add($BaselineRecord)
+                }
+            }
+
+                        # Collect unmatched current records
+
+            $UnmatchedCurrent = [System.Collections.Generic.List[object]]::new()
+
+            for ($i = 0; $i -lt $CurrentRecords.Count; $i++) {
+
+                if (-not $MatchedCurrent[$i]) {
+                    $UnmatchedCurrent.Add($CurrentRecords[$i])
+                }
+            }
+
+                        # Skip fully matched identity groups
+
+            if (
+                $UnmatchedBaseline.Count -eq 0 -and
+                $UnmatchedCurrent.Count -eq 0
+            ) {
+                continue
+            }
+
+                        # Identify additional records within existing groups
+
+            if ($UnmatchedBaseline.Count -eq 0) {
+
+                foreach ($Record in $UnmatchedCurrent) {
+
+                    $Changes.Add([PSCustomObject]@{
+                        ChangeType     = 'Added'
+                        Entry          = $Record.Entry
+                        EntryLocation  = $Record.'Entry Location'
+                        Category       = $Record.Category
+                        Profile        = $Record.Profile
+                        BaselineRecord = $null
+                        CurrentRecord  = $Record
+                    })
+
+                    $Summary.Added++
+                }
+
+                continue
+            }
+
+                        # Identify removed records within existing groups
+
+            if ($UnmatchedCurrent.Count -eq 0) {
+
+                foreach ($Record in $UnmatchedBaseline) {
+
+                    $Changes.Add([PSCustomObject]@{
+                        ChangeType     = 'Removed'
+                        Entry          = $Record.Entry
+                        EntryLocation  = $Record.'Entry Location'
+                        Category       = $Record.Category
+                        Profile        = $Record.Profile
+                        BaselineRecord = $Record
+                        CurrentRecord  = $null
+                    })
+
+                    $Summary.Removed++
+                }
+
+                continue
+            }
+
+                        # Identify modified records
+
+            if (
+                $UnmatchedBaseline.Count -eq 1 -and
+                $UnmatchedCurrent.Count -eq 1
+            ) {
+
+                $BaselineRecord = $UnmatchedBaseline[0]
+                $CurrentRecord = $UnmatchedCurrent[0]
+
+                $PropertyChanges = @(
+                    Get-AutorunsPropertyChanges `
+                        -BaselineRecord $BaselineRecord `
+                        -CurrentRecord $CurrentRecord `
+                        -Properties $MonitoredProperties
+                )
+
+                $Changes.Add([PSCustomObject]@{
+                    ChangeType      = 'Modified'
+                    Entry           = $CurrentRecord.Entry
+                    EntryLocation   = $CurrentRecord.'Entry Location'
+                    Category        = $CurrentRecord.Category
+                    Profile         = $CurrentRecord.Profile
+                    BaselineRecord  = $BaselineRecord
+                    CurrentRecord   = $CurrentRecord
+                    PropertyChanges = $PropertyChanges
+                })
+
+                $Summary.Modified++
+
+                continue
+            }
+
+                        # Identify ambiguous identity groups
+
+            $Record = $UnmatchedCurrent[0]
+
+            $Changes.Add([PSCustomObject]@{
+                ChangeType       = 'Ambiguous'
+                Entry            = $Record.Entry
+                EntryLocation    = $Record.'Entry Location'
+                Category         = $Record.Category
+                Profile          = $Record.Profile
+                BaselineRecords  = $UnmatchedBaseline.ToArray()
+                CurrentRecords   = $UnmatchedCurrent.ToArray()
+                BaselineCount    = $UnmatchedBaseline.Count
+                CurrentCount     = $UnmatchedCurrent.Count
+            })
+
+            $Summary.Ambiguous++
+        }
+
+                # Return structured comparison results
+
+        return [PSCustomObject]@{
+            BaselineCount = $BaselineSnapshot.Count
+            CurrentCount  = $CurrentSnapshot.Count
+            Summary       = [PSCustomObject]$Summary
+            Changes       = $Changes.ToArray()
+        }
     }
 
     # Main execution logic
