@@ -1,18 +1,19 @@
-
 function Invoke-AutorunsCheck {
     [CmdletBinding()]
     param (
         [Parameter(Mandatory = $true)]
-        [ValidateSet('Baseline', 'Compare')]
+        [ValidateSet('Baseline', 'Compare', 'List')]
         [string]$Mode,
 
-        [string]$BaselinePath = (
-            Join-Path $env:ProgramData 'Autoruns\Baseline.csv'
+        [string]$BaselineDirectory = (
+            Join-Path $env:ProgramData 'Autoruns'
         ),
 
         [string]$SysinternalsPath = (
             Join-Path $env:ProgramFiles 'Sysinternals'
         ),
+
+        [string]$BaselineTimestamp,
 
         [switch]$Force
     )
@@ -50,9 +51,12 @@ function Invoke-AutorunsCheck {
             [string]$Path
         )
 
-        $FullPath = [System.IO.Path]::GetFullPath($Path)
-        $Directory = Split-Path -Path $FullPath -Parent
-        $Root = [System.IO.Path]::GetPathRoot($FullPath)
+        $Directory = [System.IO.Path]::GetFullPath($Path)
+        $Root = [System.IO.Path]::GetPathRoot($Directory)
+
+        if ($Directory -ne $Root) {
+            $Directory = $Directory.TrimEnd('\')
+        }
 
         # Validate storage filesystem
 
@@ -396,7 +400,7 @@ function Invoke-AutorunsCheck {
             throw "Autorunsc returned insufficient snapshot data."
         }
 
-                # Convert CSV output into PowerShell objects
+        # Convert CSV output into PowerShell objects
 
         $Snapshot = @(
             $RawOutput | ConvertFrom-Csv -ErrorAction Stop
@@ -430,7 +434,7 @@ function Invoke-AutorunsCheck {
             }
         }
 
-                # Validate required record values
+        # Validate required record values
 
         foreach ($Record in $Snapshot) {
             if (
@@ -449,8 +453,143 @@ function Invoke-AutorunsCheck {
         return $Snapshot
     }
 
+    function Get-AutorunsBaselines {
+        param (
+            [Parameter(Mandatory = $true)]
+            [string]$Directory
+        )
+
+        # Discover timestamped baseline files
+
+        $Baselines = @(
+            Get-ChildItem -LiteralPath $Directory `
+                -Filter 'Baseline_*.csv' `
+                -File -Force -ErrorAction Stop |
+                Where-Object {
+                    $_.Name -cmatch '^Baseline_[0-9]{8}_[0-9]{6}\.csv$'
+                } |
+                Sort-Object Name
+        )
+
+        return $Baselines
+    }
+
     function Save-AutorunsBaseline {
-        # Save and protect the baseline
+        param (
+            [Parameter(Mandatory = $true)]
+            [object[]]$Snapshot,
+
+            [Parameter(Mandatory = $true)]
+            [string]$Directory
+        )
+
+        # Generate timestamped filenames
+
+        $Timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+
+        $CsvPath = Join-Path $Directory "Baseline_$Timestamp.csv"
+
+        $HashPath = Join-Path $Directory "Baseline_$Timestamp.sha256"
+
+        # Prevent filename collisions
+
+        if (
+            (Test-Path -LiteralPath $CsvPath -ErrorAction Stop) -or
+            (Test-Path -LiteralPath $HashPath -ErrorAction Stop)
+        ) {
+            throw "A baseline file already exists for timestamp '$Timestamp'. Retry the operation."
+        }
+
+        # Generate unique temporary file paths
+
+        $TemporaryID = [System.Guid]::NewGuid().ToString('N')
+
+        $TempCsvPath = Join-Path $Directory "$TemporaryID.tmp.csv"
+
+        $TempHashPath = Join-Path $Directory "$TemporaryID.tmp.sha256"
+
+        # Track baseline publication status
+
+        $HashPublished = $false
+        $CsvPublished = $false
+        $SaveCompleted = $false
+
+        try {
+            # Export snapshot to temporary CSV
+
+            $Snapshot | Export-Csv -LiteralPath $TempCsvPath `
+                -NoTypeInformation `
+                -Encoding UTF8 `
+                -NoClobber `
+                -ErrorAction Stop
+
+            # Validate temporary CSV security
+
+            Assert-SecureAutorunsFile -Path $TempCsvPath
+
+            # Calculate baseline integrity hash
+
+            $Hash = (
+                Get-FileHash -LiteralPath $TempCsvPath `
+                    -Algorithm SHA256 `
+                    -ErrorAction Stop
+            ).Hash
+
+            # Store hash in temporary sidecar file
+
+            $Hash | Out-File -LiteralPath $TempHashPath `
+                -Encoding ASCII `
+                -NoClobber `
+                -ErrorAction Stop
+
+            # Validate temporary hash file security
+
+            Assert-SecureAutorunsFile -Path $TempHashPath
+
+            # Publish baseline files without overwriting
+
+            [System.IO.File]::Move($TempHashPath, $HashPath)
+            $HashPublished = $true
+
+            [System.IO.File]::Move($TempCsvPath, $CsvPath)
+            $CsvPublished = $true
+
+            # Validate published baseline files
+
+            Assert-SecureAutorunsFile -Path $HashPath
+            Assert-SecureAutorunsFile -Path $CsvPath
+
+            $SaveCompleted = $true
+        }
+        finally {
+            # Identify temporary files requiring cleanup
+
+            $CleanupPaths = @($TempCsvPath, $TempHashPath)
+
+            # Remove incomplete baseline files
+
+            if (-not $SaveCompleted) {
+                if ($CsvPublished) {
+                    $CleanupPaths += $CsvPath
+                }
+
+                if ($HashPublished) {
+                    $CleanupPaths += $HashPath
+                }
+            }
+
+            foreach ($CleanupPath in $CleanupPaths) {
+                try {
+                    if (Test-Path -LiteralPath $CleanupPath -ErrorAction Stop) {
+                        Remove-Item -LiteralPath $CleanupPath `
+                            -Force -ErrorAction Stop
+                    }
+                }
+                catch {
+                    Write-Warning "Failed to clean up '$CleanupPath': $_"
+                }
+            }
+        }
     }
 
     function Compare-AutorunsSnapshot {
@@ -459,17 +598,53 @@ function Invoke-AutorunsCheck {
 
     # Main execution logic
 
+    # Normalize and validate baseline storage
+
+    $BaselineDirectory = [System.IO.Path]::GetFullPath(
+        $BaselineDirectory
+    )
+
+    Initialize-AutorunsStorage -Path $BaselineDirectory
+
+    # Discover existing baselines
+
+    $ExistingBaselines = @(
+        Get-AutorunsBaselines -Directory $BaselineDirectory
+    )
+
+    Write-Verbose "Found $($ExistingBaselines.Count) existing baselines."
+
+    # Require explicit authorization for additional baselines
+
+    if ($Mode -eq 'Baseline') {
+        if ($ExistingBaselines.Count -gt 0 -and -not $Force) {
+            throw "A baseline already exists. Use -Force to create an additional baseline."
+        }
+    }
+
+    # List available baselines
+
+    if ($Mode -eq 'List') {
+        if ($ExistingBaselines.Count -eq 0) {
+            Write-Host "No Autoruns baselines found."
+            return
+        }
+
+        $ExistingBaselines | Select-Object `
+            @{Name = 'Timestamp'; Expression = {
+                $_.BaseName.Substring(9)
+            }},
+            Name,
+            Length
+
+        return
+    }
+
+    # Validate Autorunsc executable
+
     $AutorunscPath = Resolve-AutorunsPath -Directory $SysinternalsPath
 
     Write-Verbose "Validated Autorunsc executable: $AutorunscPath"
-
-    Initialize-AutorunsStorage -Path $BaselinePath
-
-    # Validate existing baseline file
-
-    if (Test-Path -LiteralPath $BaselinePath -ErrorAction Stop) {
-        Assert-SecureAutorunsFile -Path $BaselinePath
-    }
 
     # Collect current Autoruns snapshot
 
@@ -478,4 +653,16 @@ function Invoke-AutorunsCheck {
     )
 
     Write-Verbose "Current snapshot contains $($CurrentSnapshot.Count) records."
+
+        # Save a new baseline
+
+    if ($Mode -eq 'Baseline') {
+        Save-AutorunsBaseline `
+            -Snapshot $CurrentSnapshot `
+            -Directory $BaselineDirectory
+
+        Write-Host "Autoruns baseline created successfully."
+
+        return
+    }
 }
