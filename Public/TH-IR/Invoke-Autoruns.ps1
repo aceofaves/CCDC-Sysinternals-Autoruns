@@ -1,4 +1,204 @@
 function Invoke-Autoruns {
+    <#
+    .SYNOPSIS
+        Creates and compares timestamped snapshots of Windows persistence
+        entries using Microsoft Sysinternals Autoruns.
+
+    .DESCRIPTION
+        Invoke-Autoruns uses Autorunsc to collect information about common
+        Windows persistence locations and identify changes over time.
+
+        Baseline mode creates a timestamped CSV snapshot with an associated
+        SHA-256 integrity file. Existing baselines are preserved.
+
+        Compare mode collects a new snapshot and compares it against a
+        selected baseline. Changes are classified as Added, Removed,
+        Modified, or Ambiguous. Unchanged entries are summarized numerically.
+
+        List mode displays available baselines without initiating a scan.
+
+        The function validates the Autorunsc executable, baseline storage
+        permissions, file integrity, CSV structure, and snapshot completeness
+        thresholds before performing the applicable operations.
+
+    .PARAMETER Mode
+        Specifies the operation to perform.
+
+        Baseline
+            Creates and verifies a new timestamped baseline.
+
+        Compare
+            Compares the current system against an existing baseline.
+
+        List
+            Displays available timestamped baselines.
+
+    .PARAMETER BaselineDirectory
+        Specifies the directory used to store and retrieve baselines.
+
+        Storage must reside on a fixed local NTFS drive and satisfy the
+        required ownership and access control restrictions.
+
+        Defaults to C:\ProgramData\Autoruns on a standard installation.
+
+    .PARAMETER SysinternalsPath
+        Specifies the directory containing autorunsc64.exe.
+
+        Defaults to the Sysinternals directory under Program Files.
+
+        The executable must have a valid Microsoft Corporation signature.
+
+    .PARAMETER BaselineTimestamp
+        Specifies the timestamp of an existing baseline to compare against.
+
+        Expected format is yyyyMMdd_HHmmss.
+
+        When omitted, Compare mode prompts the operator to select an
+        available baseline.
+
+    .PARAMETER Force
+        Authorizes creation of an additional timestamped baseline when
+        existing baselines are present.
+
+        Existing baselines remain intact. This switch does not bypass
+        integrity, permission, or snapshot completeness safeguards.
+
+        Supported only in Baseline mode.
+
+    .PARAMETER AsObject
+        Returns a structured PowerShell object containing comparison
+        results instead of displaying the standard console report.
+
+        Supported only in Compare mode.
+
+    .PARAMETER AllowIncompleteBaseline
+        Authorizes saving a baseline that falls outside the configured
+        snapshot completeness thresholds.
+
+        Use only after investigating the reason for the reduced record
+        count. Integrity and structural validation remain enforced.
+
+        Supported only in Baseline mode.
+
+    .PARAMETER MinimumRecordCount
+        Specifies the minimum expected number of Autoruns records.
+
+        The default is 100.
+
+        Baseline mode rejects snapshots below this threshold unless
+        AllowIncompleteBaseline is explicitly specified.
+
+        Compare mode displays a warning and continues processing.
+
+    .PARAMETER DropThresholdPercent
+        Specifies the percentage reduction in record count that triggers
+        a snapshot completeness safeguard.
+
+        The default is 25 percent. Valid values range from 1 through 100.
+
+        Compare mode uses the selected baseline as its reference.
+        Subsequent baseline creation uses the most recent existing
+        baseline as its reference.
+
+    .EXAMPLE
+        Invoke-Autoruns -Mode Compare
+
+        Prompts the operator to select a baseline and displays detected
+        changes alongside a numerical summary.
+
+    .EXAMPLE
+        Invoke-Autoruns -Mode Baseline
+
+        Creates an initial timestamped baseline using the default
+        Sysinternals and baseline storage directories.
+
+    .EXAMPLE
+        Invoke-Autoruns -Mode Baseline -Force
+
+        Creates an additional timestamped baseline while preserving
+        previously saved baselines.
+
+    .EXAMPLE
+        Invoke-Autoruns -Mode List
+
+        Displays available baseline timestamps, filenames, and sizes.
+
+    .EXAMPLE
+        Invoke-Autoruns -Mode Compare -BaselineTimestamp '20261219_131820'
+
+        Compares the current system against a specific baseline without
+        prompting for interactive selection.
+
+    .EXAMPLE
+        Invoke-Autoruns -Mode Baseline -SysinternalsPath 'C:\Tools\Sysinternals'
+
+        Creates a baseline using a custom Sysinternals installation path.
+
+    .EXAMPLE
+        $Result = Invoke-Autoruns -Mode Compare -AsObject
+        $Result.Summary
+        $Result.Changes
+        $Result.PotentiallyIncomplete
+
+        Stores comparison results for filtering, automation, or further
+        investigation.
+
+    .EXAMPLE
+        Invoke-Autoruns -Mode Compare -Verbose
+
+        Displays detailed execution and validation information throughout
+        the comparison process.
+
+    .INPUTS
+        None.
+
+        This function does not accept pipeline input.
+
+    .OUTPUTS
+        System.Management.Automation.PSCustomObject
+
+        Compare mode with AsObject returns structured comparison results,
+        including baseline and current record counts, change summaries,
+        individual changes, and snapshot completeness warnings.
+
+        List mode returns baseline metadata objects.
+
+        Baseline mode and standard Compare mode display console messages
+        and reports.
+
+    .NOTES
+        Author: Savannah Darling (aceofspades)
+        Project: CCDC Sysinternals Autoruns
+        Developed: December 2026
+
+        Requirements
+            Windows PowerShell 5.1
+            Elevated administrative privileges
+            Microsoft Sysinternals autorunsc64.exe
+            Fixed local NTFS baseline storage
+
+        Security considerations
+            Baseline integrity verification depends on the protection
+            of both the CSV and its corresponding SHA-256 file.
+
+            An attacker with sufficient privileges may be able to modify
+            both files.
+
+            Persistence present during initial baseline creation may
+            remain undetected during subsequent comparisons.
+
+            Snapshot completeness thresholds are heuristic safeguards
+            and cannot guarantee complete collection.
+
+            Detected changes require investigation to determine whether
+            they represent legitimate activity or malicious persistence.
+
+        Tested on Windows Server 2019.
+
+    .LINK
+        https://learn.microsoft.com/en-us/sysinternals/downloads/autoruns
+    #>
+
     [CmdletBinding()]
     param (
         [Parameter(Mandatory = $true)]
