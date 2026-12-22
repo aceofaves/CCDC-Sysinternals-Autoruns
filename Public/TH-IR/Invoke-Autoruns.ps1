@@ -643,13 +643,19 @@ function Invoke-Autoruns {
             [System.IO.File]::Move($TempCsvPath, $CsvPath)
             $CsvPublished = $true
 
-            # Validate published baseline files
+            # Verify published baseline integrity and permissions
 
-            Assert-SecureAutorunsFile -Path $HashPath
-            Assert-SecureAutorunsFile -Path $CsvPath
+            $VerifiedSnapshot = @(
+                Import-AutorunsBaseline -CsvPath $CsvPath
+            )
+
+            if ($VerifiedSnapshot.Count -ne $Snapshot.Count) {
+                throw "Saved baseline record count does not match the original snapshot."
+            }
 
             $SaveCompleted = $true
         }
+        
         finally {
             # Identify temporary files requiring cleanup
 
