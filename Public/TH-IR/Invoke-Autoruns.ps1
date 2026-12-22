@@ -17,7 +17,15 @@ function Invoke-Autoruns {
 
         [switch]$Force,
 
-        [switch]$AsObject
+        [switch]$AsObject,
+
+        [switch]$AllowIncompleteBaseline,
+
+        [ValidateRange(1, 2147483647)]
+        [int]$MinimumRecordCount = 100,
+
+        [ValidateRange(1, 100)]
+        [int]$DropThresholdPercent = 25
     )
 
     # Internal helper functions
@@ -216,7 +224,6 @@ function Invoke-Autoruns {
         # Create and validate storage directories in order
 
         foreach ($ValidationPath in $DirectoriesToValidate) {
-
             if ($ValidationPath -in $MissingDirectories) {
                 [System.IO.Directory]::CreateDirectory(
                     $ValidationPath,
@@ -472,6 +479,40 @@ function Invoke-Autoruns {
         return $Snapshot
     }
 
+    function Test-AutorunsSnapshotCompleteness {
+        param (
+            [Parameter(Mandatory = $true)]
+            [int]$CurrentCount,
+            [int]$ReferenceCount = 0,
+            [int]$MinimumCount = 100,
+            [int]$DropPercent = 25
+        )
+
+        # Zero records always fail, even with the baseline override.
+        if ($CurrentCount -le 0) {
+            throw "Autoruns snapshot contains no records."
+        }
+
+        $Reasons = @()
+        if ($CurrentCount -lt $MinimumCount) {
+            $Reasons += "Received $CurrentCount records, below the minimum of $MinimumCount."
+        }
+
+        # Check the exact threshold before rounding for display.
+        if ($ReferenceCount -gt 0) {
+            $Loss = $ReferenceCount - $CurrentCount
+            if ((100L * $Loss) -ge ([long]$DropPercent * $ReferenceCount)) {
+                $Reduction = [math]::Round(100.0 * $Loss / $ReferenceCount, 2)
+                $Reasons += "Records fell from $ReferenceCount to $CurrentCount ($Reduction% drop, threshold $DropPercent%)."
+            }
+        }
+
+        [PSCustomObject]@{
+            PotentiallyIncomplete = ($Reasons.Count -gt 0)
+            Reasons               = $Reasons
+        }
+    }
+
     function Get-AutorunsBaselines {
         param (
             [Parameter(Mandatory = $true)]
@@ -655,7 +696,7 @@ function Invoke-Autoruns {
 
             $SaveCompleted = $true
         }
-        
+
         finally {
             # Identify temporary files requiring cleanup
 
@@ -863,7 +904,7 @@ function Invoke-Autoruns {
             return $Groups
         }
 
-                # Identify differences between two records
+        # Identify differences between two records
 
         function Get-AutorunsPropertyChanges {
             param (
@@ -878,12 +919,10 @@ function Invoke-Autoruns {
             )
 
             foreach ($Property in $Properties) {
-
                 $OldValue = [string]$BaselineRecord.$Property
                 $NewValue = [string]$CurrentRecord.$Property
 
                 if ($OldValue -cne $NewValue) {
-
                     [PSCustomObject]@{
                         Property      = $Property
                         BaselineValue = $OldValue
@@ -892,7 +931,7 @@ function Invoke-Autoruns {
                 }
             }
         }
-        
+
         # Build grouped lookup tables
 
         $BaselineGroups = Group-AutorunsEntries `
@@ -929,7 +968,7 @@ function Invoke-Autoruns {
 
         # Compare each identity group
 
-             $GroupsDone = 0
+        $GroupsDone = 0
 
         foreach ($Key in $AllKeys) {
             if ($ScanProgress -and $GroupsDone % 50 -eq 0) {
@@ -958,9 +997,7 @@ function Invoke-Autoruns {
             # Identify added entries
 
             if ($BaselineRecords.Count -eq 0) {
-
                 foreach ($Record in $CurrentRecords) {
-
                     $Changes.Add([PSCustomObject]@{
                         ChangeType     = 'Added'
                         Entry          = $Record.Entry
@@ -977,12 +1014,10 @@ function Invoke-Autoruns {
                 continue
             }
 
-                        # Identify removed entries
+            # Identify removed entries
 
             if ($CurrentRecords.Count -eq 0) {
-
                 foreach ($Record in $BaselineRecords) {
-
                     $Changes.Add([PSCustomObject]@{
                         ChangeType     = 'Removed'
                         Entry          = $Record.Entry
@@ -999,18 +1034,16 @@ function Invoke-Autoruns {
                 continue
             }
 
-                        # Track matched and unmatched records
+            # Track matched and unmatched records
 
             $MatchedCurrent = [bool[]]::new($CurrentRecords.Count)
 
             $UnmatchedBaseline = [System.Collections.Generic.List[object]]::new()
 
             foreach ($BaselineRecord in $BaselineRecords) {
-
                 $MatchFound = $false
 
                 for ($i = 0; $i -lt $CurrentRecords.Count; $i++) {
-
                     if ($MatchedCurrent[$i]) {
                         continue
                     }
@@ -1023,7 +1056,6 @@ function Invoke-Autoruns {
                     )
 
                     if ($PropertyChanges.Count -eq 0) {
-
                         $MatchedCurrent[$i] = $true
                         $MatchFound = $true
                         $Summary.Unchanged++
@@ -1037,18 +1069,17 @@ function Invoke-Autoruns {
                 }
             }
 
-                        # Collect unmatched current records
+            # Collect unmatched current records
 
             $UnmatchedCurrent = [System.Collections.Generic.List[object]]::new()
 
             for ($i = 0; $i -lt $CurrentRecords.Count; $i++) {
-
                 if (-not $MatchedCurrent[$i]) {
                     $UnmatchedCurrent.Add($CurrentRecords[$i])
                 }
             }
 
-                        # Skip fully matched identity groups
+            # Skip fully matched identity groups
 
             if (
                 $UnmatchedBaseline.Count -eq 0 -and
@@ -1057,12 +1088,10 @@ function Invoke-Autoruns {
                 continue
             }
 
-                        # Identify additional records within existing groups
+            # Identify additional records within existing groups
 
             if ($UnmatchedBaseline.Count -eq 0) {
-
                 foreach ($Record in $UnmatchedCurrent) {
-
                     $Changes.Add([PSCustomObject]@{
                         ChangeType     = 'Added'
                         Entry          = $Record.Entry
@@ -1079,12 +1108,10 @@ function Invoke-Autoruns {
                 continue
             }
 
-                        # Identify removed records within existing groups
+            # Identify removed records within existing groups
 
             if ($UnmatchedCurrent.Count -eq 0) {
-
                 foreach ($Record in $UnmatchedBaseline) {
-
                     $Changes.Add([PSCustomObject]@{
                         ChangeType     = 'Removed'
                         Entry          = $Record.Entry
@@ -1101,13 +1128,12 @@ function Invoke-Autoruns {
                 continue
             }
 
-                        # Identify modified records
+            # Identify modified records
 
             if (
                 $UnmatchedBaseline.Count -eq 1 -and
                 $UnmatchedCurrent.Count -eq 1
             ) {
-
                 $BaselineRecord = $UnmatchedBaseline[0]
                 $CurrentRecord = $UnmatchedCurrent[0]
 
@@ -1134,7 +1160,7 @@ function Invoke-Autoruns {
                 continue
             }
 
-                        # Identify ambiguous identity groups
+            # Identify ambiguous identity groups
 
             $Record = $UnmatchedCurrent[0]
 
@@ -1153,7 +1179,7 @@ function Invoke-Autoruns {
             $Summary.Ambiguous++
         }
 
-                # Return structured comparison results
+        # Return structured comparison results
 
         return [PSCustomObject]@{
             BaselineCount = $BaselineSnapshot.Count
@@ -1163,7 +1189,7 @@ function Invoke-Autoruns {
         }
     }
 
-        function Show-AutorunsComparison {
+    function Show-AutorunsComparison {
         param (
             [Parameter(Mandatory = $true)]
             [object]$Result,
@@ -1187,13 +1213,12 @@ function Invoke-Autoruns {
         Write-Host "Unchanged: $($Result.Summary.Unchanged)"
         Write-Host ""
 
-                if ($Result.Changes.Count -eq 0) {
+        if ($Result.Changes.Count -eq 0) {
             Write-Host "No changes detected in monitored properties."
             return
         }
 
         foreach ($Change in $Result.Changes) {
-
             Write-Host ("-" * 60)
             Write-Host "[$($Change.ChangeType.ToUpper())]" -ForegroundColor Yellow
             Write-Host ""
@@ -1204,8 +1229,7 @@ function Invoke-Autoruns {
             Write-Host "Entry Location: $($Change.EntryLocation)"
             Write-Host ""
 
-                        switch ($Change.ChangeType) {
-
+            switch ($Change.ChangeType) {
                 'Added' {
                     $Record = $Change.CurrentRecord
 
@@ -1231,7 +1255,6 @@ function Invoke-Autoruns {
                     Write-Host ""
 
                     foreach ($PropertyChange in $Change.PropertyChanges) {
-
                         Write-Host "  $($PropertyChange.Property)"
                         Write-Host "    Baseline: $($PropertyChange.BaselineValue)"
                         Write-Host "    Current:  $($PropertyChange.CurrentValue)"
@@ -1274,7 +1297,18 @@ function Invoke-Autoruns {
 
     # Main execution logic
 
-        # Validate parameter combinations
+    # Validate parameter combinations
+
+    if ($AllowIncompleteBaseline -and $Mode -ne 'Baseline') {
+        throw "-AllowIncompleteBaseline is only supported in Baseline mode."
+    }
+
+    if ($Mode -eq 'List' -and (
+        $PSBoundParameters.ContainsKey('MinimumRecordCount') -or
+        $PSBoundParameters.ContainsKey('DropThresholdPercent')
+    )) {
+        throw "Snapshot thresholds are only supported in Baseline and Compare modes."
+    }
 
     if ($Force -and $Mode -ne 'Baseline') {
         throw "-Force is only supported in Baseline mode."
@@ -1300,7 +1334,7 @@ function Invoke-Autoruns {
         $BaselineDirectory
     )
 
-        if (-not (Test-Path -LiteralPath $BaselineDirectory -ErrorAction Stop)) {
+    if (-not (Test-Path -LiteralPath $BaselineDirectory -ErrorAction Stop)) {
         if ($Mode -eq 'List') {
             Write-Host "No Autoruns baselines found."
             return
@@ -1348,7 +1382,12 @@ function Invoke-Autoruns {
         return
     }
 
-        # Select baseline for comparison
+    # Discovery sorts timestamped names oldest first.
+    $SelectedBaseline = $null
+    $BaselineSnapshot = @()
+    if ($Mode -eq 'Baseline' -and $ExistingBaselines.Count -gt 0) {
+        $SelectedBaseline = $ExistingBaselines[-1]
+    }
 
     if ($Mode -eq 'Compare') {
         $SelectedBaseline = Select-AutorunsBaseline `
@@ -1369,9 +1408,8 @@ function Invoke-Autoruns {
     }
 
     try {
-        # Verify and import selected baseline
-
-        if ($Mode -eq 'Compare') {
+        # Verify the reference before using its count. Never bypass integrity failures.
+        if ($null -ne $SelectedBaseline) {
             Write-Progress @ScanProgress `
                 -Status 'Verifying and loading baseline' `
                 -PercentComplete 0
@@ -1408,6 +1446,25 @@ function Invoke-Autoruns {
         )
 
         Write-Verbose "Current snapshot contains $($CurrentSnapshot.Count) records."
+
+        $Check = Test-AutorunsSnapshotCompleteness `
+            -CurrentCount $CurrentSnapshot.Count `
+            -ReferenceCount $BaselineSnapshot.Count `
+            -MinimumCount $MinimumRecordCount `
+            -DropPercent $DropThresholdPercent
+
+        if ($Check.PotentiallyIncomplete) {
+            $Message = "Potentially incomplete Autoruns snapshot. " + ($Check.Reasons -join ' ')
+            if ($Mode -eq 'Compare') {
+                Write-Warning "$Message Verify collection before treating missing entries as removals."
+            }
+            elseif (-not $AllowIncompleteBaseline) {
+                throw "$Message Baseline not saved. Investigate first. Use -AllowIncompleteBaseline only if intentional."
+            }
+            else {
+                Write-Warning "$Message Saving because -AllowIncompleteBaseline was specified."
+            }
+        }
 
         # Save a new baseline
 
@@ -1448,6 +1505,11 @@ function Invoke-Autoruns {
                 $ComparisonResult | Add-Member `
                     -NotePropertyName BaselineTimestamp `
                     -NotePropertyValue $SelectedBaseline.BaseName.Substring(9)
+
+                $ComparisonResult | Add-Member -NotePropertyMembers @{
+                    PotentiallyIncomplete = $Check.PotentiallyIncomplete
+                    SnapshotWarnings      = $Check.Reasons
+                }
 
                 return $ComparisonResult
             }
