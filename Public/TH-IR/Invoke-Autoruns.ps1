@@ -50,7 +50,9 @@ function Invoke-Autoruns {
     function Initialize-AutorunsStorage {
         param (
             [Parameter(Mandatory = $true)]
-            [string]$Path
+            [string]$Path,
+
+            [switch]$AllowCreate
         )
 
         $Directory = [System.IO.Path]::GetFullPath($Path)
@@ -170,7 +172,10 @@ function Invoke-Autoruns {
 
         # Create missing directories with restrictive permissions
 
-        if (-not (Test-Path -LiteralPath $Directory)) {
+        if (-not (Test-Path -LiteralPath $Directory -ErrorAction Stop)) {
+            if (-not $AllowCreate) {
+                throw "Baseline directory does not exist: '$Directory'."
+            }
             $Security = [System.Security.AccessControl.DirectorySecurity]::new()
 
             $Security.SetAccessRuleProtection($true, $false)
@@ -1289,7 +1294,19 @@ function Invoke-Autoruns {
         $BaselineDirectory
     )
 
-    Initialize-AutorunsStorage -Path $BaselineDirectory
+        if (-not (Test-Path -LiteralPath $BaselineDirectory -ErrorAction Stop)) {
+        if ($Mode -eq 'List') {
+            Write-Host "No Autoruns baselines found."
+            return
+        }
+
+        if ($Mode -eq 'Compare') {
+            throw "Baseline directory does not exist: '$BaselineDirectory'."
+        }
+    }
+
+    Initialize-AutorunsStorage -Path $BaselineDirectory `
+        -AllowCreate:($Mode -eq 'Baseline')
 
     # Discover existing baselines
 
